@@ -1,12 +1,18 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState, createContext, useContext } from "react";
 
-const API_URL = import.meta.env.VITE_API_URL || "http://localhost:3000";
+const API_URL = import.meta.env.VITE_API_URL || "";
 
-async function api(path, opts) {
+const AuthCtx = createContext(null);
+
+async function api(path, opts = {}) {
   const res = await fetch(`${API_URL}${path}`, {
-    headers: { "Content-Type": "application/json" },
+    credentials: "include",
+    headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
     ...opts,
   });
+  if (res.status === 401 && !path.includes("/auth/login")) {
+    throw new Error("Sesión expirada. Vuelve a iniciar sesión.");
+  }
   if (!res.ok) {
     let msg = `Error ${res.status}`;
     try {
@@ -24,6 +30,114 @@ async function api(path, opts) {
 function formatMoney(n) {
   const x = Number(n ?? 0);
   return x.toLocaleString(undefined, { style: "currency", currency: "USD" });
+}
+
+function canSeeTab(rol, tabId) {
+  const map = {
+    rol_admin: ["tienda", "admin", "compras", "reportes"],
+    rol_vendedor: ["tienda", "admin"],
+    rol_inventario: ["admin"],
+    rol_compras: ["compras"],
+    rol_reportes: ["reportes"],
+  };
+  return (map[rol] || []).includes(tabId);
+}
+
+function AuthProvider({ children }) {
+  const [user, setUser] = useState(null);
+  const [loading, setLoading] = useState(true);
+
+  async function refresh() {
+    try {
+      const data = await api("/api/auth/me");
+      setUser(data.user);
+    } catch {
+      setUser(null);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    refresh();
+  }, []);
+
+  async function login(username, password) {
+    const data = await api("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ username, password }),
+    });
+    setUser(data.user);
+    return data.user;
+  }
+
+  async function logout() {
+    try {
+      await api("/api/auth/logout", { method: "POST" });
+    } catch {
+      // si ya no hay sesión, igual limpiamos
+    }
+    setUser(null);
+  }
+
+  return (
+    <AuthCtx.Provider value={{ user, loading, login, logout, refresh }}>
+      {children}
+    </AuthCtx.Provider>
+  );
+}
+
+function useAuth() {
+  return useContext(AuthCtx);
+}
+
+function Login() {
+  const { login } = useAuth();
+  const [username, setUsername] = useState("admin");
+  const [password, setPassword] = useState("secret");
+  const [error, setError] = useState("");
+
+  async function onSubmit(e) {
+    e.preventDefault();
+    setError("");
+    try {
+      await login(username, password);
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  return (
+    <div className="loginWrap">
+      <form className="card loginCard" onSubmit={onSubmit}>
+        <h1>Tienda UVG</h1>
+        <p className="muted">Proyecto 3 — inicia sesión</p>
+
+        <label>
+          <span className="muted">Usuario</span>
+          <input value={username} onChange={(e) => setUsername(e.target.value)} />
+        </label>
+        <label>
+          <span className="muted">Contraseña</span>
+          <input
+            type="password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+          />
+        </label>
+
+        <button className="btn" type="submit">
+          Entrar
+        </button>
+
+        {error && <div className="error">{error}</div>}
+
+        <div className="loginHint muted">
+          Prueba: admin, vendedor, inventario, compras, reportes — clave: secret
+        </div>
+      </form>
+    </div>
+  );
 }
 
 function Table({ rows, columns, keyField }) {
@@ -72,16 +186,31 @@ function exportCsv(filename, rows, columns) {
   URL.revokeObjectURL(url);
 }
 
-export default function App() {
-  const tabs = useMemo(
+function AppShell() {
+  const { user, loading, logout } = useAuth();
+  const allTabs = useMemo(
     () => [
       { id: "tienda", label: "Tienda" },
       { id: "admin", label: "Admin" },
+      { id: "compras", label: "Compras" },
       { id: "reportes", label: "Reportes" },
     ],
     []
   );
+  const tabs = useMemo(
+    () => allTabs.filter((t) => canSeeTab(user?.rol_db, t.id)),
+    [allTabs, user]
+  );
   const [tab, setTab] = useState("tienda");
+
+  useEffect(() => {
+    if (tabs.length && !tabs.find((t) => t.id === tab)) {
+      setTab(tabs[0].id);
+    }
+  }, [tabs, tab]);
+
+  if (loading) return <div className="containerWide">Cargando…</div>;
+  if (!user) return <Login />;
 
   return (
     <div className="appShell">
@@ -90,7 +219,9 @@ export default function App() {
           <div className="logoMark" aria-hidden="true" />
           <div>
             <div className="brandTitle">Tienda UVG</div>
-            <div className="brandSub muted">Inventario & ventas</div>
+            <div className="brandSub muted">
+              {user.nombre} ({user.rol_db.replace("rol_", "")})
+            </div>
           </div>
         </div>
 
@@ -106,15 +237,26 @@ export default function App() {
           ))}
         </nav>
 
-        <div className="apiBadge muted">Conectado</div>
+        <button className="btn" onClick={() => logout()}>
+          Salir
+        </button>
       </header>
 
       <main className="containerWide">
         {tab === "tienda" && <Tienda />}
-        {tab === "admin" && <Admin />}
+        {tab === "admin" && <Admin rol={user.rol_db} />}
+        {tab === "compras" && <Compras />}
         {tab === "reportes" && <Reportes />}
       </main>
     </div>
+  );
+}
+
+export default function App() {
+  return (
+    <AuthProvider>
+      <AppShell />
+    </AuthProvider>
   );
 }
 
@@ -179,8 +321,7 @@ function Tienda() {
       if (!p) continue;
       items.push({ ...p, qty });
     }
-    items.sort((a, b) => a.id_producto - b.id_producto);
-    return items;
+    return items.sort((a, b) => a.id_producto - b.id_producto);
   }, [cart, catalogo]);
 
   const totals = useMemo(() => {
@@ -235,7 +376,7 @@ function Tienda() {
         }),
       });
       setCart(new Map());
-      setCheckoutOk(`Compra realizada. id_factura_m=${r.id_factura_m}`);
+      setCheckoutOk(`Compra realizada. Factura #${r.id_factura_m}`);
       await refresh();
     } catch (e) {
       setCheckoutError(e.message);
@@ -246,20 +387,16 @@ function Tienda() {
     <div className="storeLayout">
       <section className="storeMain">
         <div className="hero cardSoft">
-          <div>
-            <div className="heroTitle">Bienvenido</div>
-          </div>
-          <div className="heroActions">
-            <button className="btn" onClick={() => refresh().catch((e) => setCheckoutError(e.message))}>
-              Refrescar catálogo
-            </button>
-          </div>
+          <div className="heroTitle">Catálogo</div>
+          <button className="btn" onClick={() => refresh().catch((e) => setCheckoutError(e.message))}>
+            Refrescar
+          </button>
         </div>
 
         <div className="filters cardSoft">
           <div className="filterGroup">
             <div className="muted">Buscar</div>
-            <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Producto o categoría…" />
+            <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Producto…" />
           </div>
           <div className="filterGroup">
             <div className="muted">Categoría</div>
@@ -272,10 +409,6 @@ function Tienda() {
               ))}
             </select>
           </div>
-          <div className="filterGroup">
-            <div className="muted">Resultados</div>
-            <div className="pill">{filtered.length}</div>
-          </div>
         </div>
 
         {loading ? (
@@ -284,22 +417,13 @@ function Tienda() {
           <div className="productGrid">
             {filtered.map((p) => (
               <div key={p.id_producto} className="productCard">
-                <div className="productMeta">
-                  <div className="productName">{p.nombre_producto}</div>
-                  <div className="muted">{p.nombre_categoria}</div>
-                </div>
-
-                <div className="productBottom">
-                  <div>
-                    <div className="productPrice">{formatMoney(p.precio)}</div>
-                    <div className={`stock ${Number(p.stock) > 0 ? "ok" : "out"}`}>
-                      Stock: {p.stock}
-                    </div>
-                  </div>
-                  <button className="btn" onClick={() => addToCart(p)} disabled={Number(p.stock) <= 0}>
-                    Agregar
-                  </button>
-                </div>
+                <div className="productName">{p.nombre_producto}</div>
+                <div className="muted">{p.nombre_categoria}</div>
+                <div className="productPrice">{formatMoney(p.precio)}</div>
+                <div className="muted">Stock: {p.stock}</div>
+                <button className="btn" onClick={() => addToCart(p)} disabled={Number(p.stock) <= 0}>
+                  Agregar
+                </button>
               </div>
             ))}
           </div>
@@ -310,98 +434,51 @@ function Tienda() {
       </section>
 
       <aside className="cartSidebar">
-        <div className="cartHeader">
-          <div className="cartTitle">Carrito</div>
-          <div className="pill">{cartItems.reduce((a, x) => a + x.qty, 0)}</div>
-        </div>
-
-        {cartItems.length === 0 ? (
-          <div className="muted" style={{ padding: 12 }}>
-            Agrega productos para comprar.
+        <div className="cartTitle">Carrito</div>
+        {cartItems.map((it) => (
+          <div key={it.id_producto} className="cartRow">
+            <span>{it.nombre_producto}</span>
+            <input
+              value={String(it.qty)}
+              onChange={(e) => setQty(it.id_producto, e.target.value, it.stock)}
+            />
           </div>
-        ) : (
-          <div className="cartItems">
-            {cartItems.map((it) => (
-              <div key={it.id_producto} className="cartRow">
-                <div style={{ minWidth: 0 }}>
-                  <div className="cartProd">{it.nombre_producto}</div>
-                  <div className="muted">{formatMoney(it.precio)} c/u • Stock {it.stock}</div>
-                </div>
-                <div className="qty">
-                  <button className="qtyBtn" onClick={() => setQty(it.id_producto, it.qty - 1, it.stock)}>
-                    −
-                  </button>
-                  <input
-                    value={String(it.qty)}
-                    onChange={(e) => setQty(it.id_producto, e.target.value, it.stock)}
-                    inputMode="numeric"
-                  />
-                  <button className="qtyBtn" onClick={() => setQty(it.id_producto, it.qty + 1, it.stock)}>
-                    +
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-
-        <div className="cartTotals">
-          <div className="line">
-            <span className="muted">Subtotal</span>
-            <span className="total">{formatMoney(totals.subtotal)}</span>
-          </div>
-        </div>
-
-        <div className="checkout cardSoft">
-          <div className="muted">Finalizar compra</div>
-          <div className="row two" style={{ marginTop: 10 }}>
-            <div>
-              <div className="muted">Cliente</div>
-              <select value={idCliente} onChange={(e) => setIdCliente(e.target.value)}>
-                {clientes.map((c) => (
-                  <option key={c.id_cliente} value={c.id_cliente}>
-                    #{c.id_cliente} {c.nombre} {c.apellido}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <div className="muted">Empleado</div>
-              <select value={idEmpleado} onChange={(e) => setIdEmpleado(e.target.value)}>
-                {empleados.map((e1) => (
-                  <option key={e1.id_empleado} value={e1.id_empleado}>
-                    #{e1.id_empleado} {e1.nombre} {e1.apellido}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-
-          <div style={{ display: "flex", gap: 10, marginTop: 12 }}>
-            <button className="btn" onClick={checkout} disabled={cartItems.length === 0}>
-              Comprar
-            </button>
-            <button className="btn danger" onClick={() => setCart(new Map())} disabled={cartItems.length === 0}>
-              Vaciar
-            </button>
-          </div>
-
-        </div>
+        ))}
+        <div className="total">{formatMoney(totals.subtotal)}</div>
+        <select value={idCliente} onChange={(e) => setIdCliente(e.target.value)}>
+          {clientes.map((c) => (
+            <option key={c.id_cliente} value={c.id_cliente}>
+              {c.nombre} {c.apellido}
+            </option>
+          ))}
+        </select>
+        <select value={idEmpleado} onChange={(e) => setIdEmpleado(e.target.value)}>
+          {empleados.map((e1) => (
+            <option key={e1.id_empleado} value={e1.id_empleado}>
+              {e1.nombre} {e1.apellido}
+            </option>
+          ))}
+        </select>
+        <button className="btn" onClick={checkout} disabled={cartItems.length === 0}>
+          Comprar
+        </button>
       </aside>
     </div>
   );
 }
 
-function Admin() {
-  const tabs = useMemo(
-    () => [
-      { id: "categorias", label: "Categorías" },
-      { id: "productos", label: "Productos" },
-      { id: "ventas", label: "Crear venta manual" },
-    ],
-    []
-  );
-  const [tab, setTab] = useState("categorias");
+function Admin({ rol }) {
+  const subAll = [
+    { id: "categorias", label: "Categorías", roles: ["rol_admin", "rol_inventario"] },
+    { id: "productos", label: "Productos", roles: ["rol_admin", "rol_inventario"] },
+    { id: "ventas", label: "Venta manual", roles: ["rol_admin", "rol_vendedor"] },
+  ];
+  const tabs = subAll.filter((t) => t.roles.includes(rol));
+  const [tab, setTab] = useState(tabs[0]?.id ?? "categorias");
+
+  if (!tabs.length) {
+    return <div className="card">Tu rol no usa esta sección.</div>;
+  }
 
   return (
     <div>
@@ -416,7 +493,6 @@ function Admin() {
           </button>
         ))}
       </div>
-
       {tab === "categorias" && <Categorias />}
       {tab === "productos" && <Productos />}
       {tab === "ventas" && <Ventas />}
@@ -431,9 +507,7 @@ function Categorias() {
   const [error, setError] = useState("");
 
   async function refresh() {
-    setError("");
-    const data = await api("/api/categorias");
-    setRows(data);
+    setRows(await api("/api/categorias"));
   }
 
   useEffect(() => {
@@ -463,90 +537,27 @@ function Categorias() {
     }
   }
 
-  async function onDelete(id) {
-    setError("");
-    try {
-      await api(`/api/categorias/${id}`, { method: "DELETE" });
-      await refresh();
-    } catch (e) {
-      setError(e.message);
-    }
-  }
-
   return (
     <div className="grid">
       <div className="card">
-        <h2>Listado</h2>
+        <h2>Categorías</h2>
         <Table
           rows={rows}
           keyField="id_categoria"
           columns={[
             { key: "id_categoria", label: "ID" },
-            { key: "nombre_categoria", label: "Categoría" },
+            { key: "nombre_categoria", label: "Nombre" },
           ]}
         />
         {error && <div className="error">{error}</div>}
       </div>
-
       <div className="card">
-        <h2>{editId ? `Editar #${editId}` : "Crear"}</h2>
         <form onSubmit={onSubmit} className="row">
-          <input
-            value={nombre}
-            onChange={(e) => setNombre(e.target.value)}
-            placeholder="Nombre de categoría"
-          />
+          <input value={nombre} onChange={(e) => setNombre(e.target.value)} placeholder="Nombre" />
           <button className="btn" type="submit">
-            {editId ? "Guardar cambios" : "Crear categoría"}
+            {editId ? "Guardar" : "Crear"}
           </button>
-          {editId && (
-            <button
-              className="btn danger"
-              type="button"
-              onClick={() => {
-                setEditId(null);
-                setNombre("");
-              }}
-            >
-              Cancelar
-            </button>
-          )}
         </form>
-
-        <h2 style={{ marginTop: 18 }}>Acciones rápidas</h2>
-        <div className="row">
-          <select
-            value={editId ?? ""}
-            onChange={(e) => {
-              const id = e.target.value ? Number(e.target.value) : null;
-              setEditId(id);
-              const r = rows.find((x) => x.id_categoria === id);
-              setNombre(r?.nombre_categoria ?? "");
-            }}
-          >
-            <option value="">Selecciona para editar…</option>
-            {rows.map((r) => (
-              <option key={r.id_categoria} value={r.id_categoria}>
-                #{r.id_categoria} - {r.nombre_categoria}
-              </option>
-            ))}
-          </select>
-          <select
-            defaultValue=""
-            onChange={(e) => {
-              const id = e.target.value ? Number(e.target.value) : null;
-              if (id) onDelete(id);
-              e.target.value = "";
-            }}
-          >
-            <option value="">Selecciona para borrar…</option>
-            {rows.map((r) => (
-              <option key={r.id_categoria} value={r.id_categoria}>
-                #{r.id_categoria} - {r.nombre_categoria}
-              </option>
-            ))}
-          </select>
-        </div>
       </div>
     </div>
   );
@@ -557,11 +568,9 @@ function Productos() {
   const [cats, setCats] = useState([]);
   const [nombre, setNombre] = useState("");
   const [catId, setCatId] = useState("");
-  const [editId, setEditId] = useState(null);
   const [error, setError] = useState("");
 
   async function refresh() {
-    setError("");
     const [prods, categorias] = await Promise.all([
       api("/api/productos"),
       api("/api/categorias"),
@@ -577,45 +586,25 @@ function Productos() {
 
   async function onSubmit(e) {
     e.preventDefault();
-    setError("");
     try {
-      const payload = {
-        nombre_producto: nombre,
-        id_categoria: Number(catId),
-      };
-      if (editId) {
-        await api(`/api/productos/${editId}`, {
-          method: "PUT",
-          body: JSON.stringify(payload),
-        });
-      } else {
-        await api("/api/productos", {
-          method: "POST",
-          body: JSON.stringify(payload),
-        });
-      }
+      await api("/api/productos", {
+        method: "POST",
+        body: JSON.stringify({
+          nombre_producto: nombre,
+          id_categoria: Number(catId),
+        }),
+      });
       setNombre("");
-      setEditId(null);
       await refresh();
     } catch (e2) {
       setError(e2.message);
     }
   }
 
-  async function onDelete(id) {
-    setError("");
-    try {
-      await api(`/api/productos/${id}`, { method: "DELETE" });
-      await refresh();
-    } catch (e) {
-      setError(e.message);
-    }
-  }
-
   return (
     <div className="grid">
       <div className="card">
-        <h2>Listado de productos</h2>
+        <h2>Productos</h2>
         <Table
           rows={rows}
           keyField="id_producto"
@@ -627,75 +616,141 @@ function Productos() {
         />
         {error && <div className="error">{error}</div>}
       </div>
-
       <div className="card">
-        <h2>{editId ? `Editar #${editId}` : "Crear"}</h2>
         <form onSubmit={onSubmit} className="row">
-          <input
-            value={nombre}
-            onChange={(e) => setNombre(e.target.value)}
-            placeholder="Nombre de producto"
-          />
+          <input value={nombre} onChange={(e) => setNombre(e.target.value)} placeholder="Producto" />
           <select value={catId} onChange={(e) => setCatId(e.target.value)}>
             {cats.map((c) => (
               <option key={c.id_categoria} value={c.id_categoria}>
-                #{c.id_categoria} - {c.nombre_categoria}
+                {c.nombre_categoria}
               </option>
             ))}
           </select>
           <button className="btn" type="submit">
-            {editId ? "Guardar cambios" : "Crear producto"}
+            Crear
           </button>
-          {editId && (
-            <button
-              className="btn danger"
-              type="button"
-              onClick={() => {
-                setEditId(null);
-                setNombre("");
-              }}
-            >
-              Cancelar
-            </button>
-          )}
         </form>
-
-        <h2 style={{ marginTop: 18 }}>Acciones rápidas</h2>
-        <div className="row">
-          <select
-            value={editId ?? ""}
-            onChange={(e) => {
-              const id = e.target.value ? Number(e.target.value) : null;
-              setEditId(id);
-              const r = rows.find((x) => x.id_producto === id);
-              setNombre(r?.nombre_producto ?? "");
-              setCatId(String(r?.id_categoria ?? catId));
-            }}
-          >
-            <option value="">Selecciona para editar…</option>
-            {rows.map((r) => (
-              <option key={r.id_producto} value={r.id_producto}>
-                #{r.id_producto} - {r.nombre_producto}
-              </option>
-            ))}
-          </select>
-          <select
-            defaultValue=""
-            onChange={(e) => {
-              const id = e.target.value ? Number(e.target.value) : null;
-              if (id) onDelete(id);
-              e.target.value = "";
-            }}
-          >
-            <option value="">Selecciona para borrar…</option>
-            {rows.map((r) => (
-              <option key={r.id_producto} value={r.id_producto}>
-                #{r.id_producto} - {r.nombre_producto}
-              </option>
-            ))}
-          </select>
-        </div>
       </div>
+    </div>
+  );
+}
+
+function Ventas() {
+  const [idEmpleado, setIdEmpleado] = useState("1");
+  const [idCliente, setIdCliente] = useState("1");
+  const [idProducto, setIdProducto] = useState("1");
+  const [cantidad, setCantidad] = useState("1");
+  const [precio, setPrecio] = useState("10");
+  const [items, setItems] = useState([]);
+  const [error, setError] = useState("");
+  const [ok, setOk] = useState("");
+
+  function addItem() {
+    setItems((prev) => [
+      ...prev,
+      {
+        id_producto: Number(idProducto),
+        cantidad: Number(cantidad),
+        precio_unitario: Number(precio),
+      },
+    ]);
+  }
+
+  async function crearVenta() {
+    setError("");
+    try {
+      const r = await api("/api/ventas", {
+        method: "POST",
+        body: JSON.stringify({
+          id_empleado: Number(idEmpleado),
+          id_cliente: Number(idCliente),
+          items,
+        }),
+      });
+      setItems([]);
+      setOk(`Venta #${r.id_factura_m}`);
+    } catch (e) {
+      setError(e.message);
+    }
+  }
+
+  return (
+    <div className="card">
+      <h2>Venta manual</h2>
+      <div className="row two">
+        <input value={idEmpleado} onChange={(e) => setIdEmpleado(e.target.value)} placeholder="id empleado" />
+        <input value={idCliente} onChange={(e) => setIdCliente(e.target.value)} placeholder="id cliente" />
+      </div>
+      <div className="row two">
+        <input value={idProducto} onChange={(e) => setIdProducto(e.target.value)} placeholder="id producto" />
+        <input value={cantidad} onChange={(e) => setCantidad(e.target.value)} placeholder="cantidad" />
+        <input value={precio} onChange={(e) => setPrecio(e.target.value)} placeholder="precio" />
+        <button className="btn" type="button" onClick={addItem}>
+          Agregar línea
+        </button>
+      </div>
+      <button className="btn" onClick={crearVenta} disabled={!items.length}>
+        Registrar venta
+      </button>
+      {ok && <div className="okBanner">{ok}</div>}
+      {error && <div className="error">{error}</div>}
+    </div>
+  );
+}
+
+function Compras() {
+  const [proveedores, setProveedores] = useState([]);
+  const [idProveedor, setIdProveedor] = useState("1");
+  const [idProducto, setIdProducto] = useState("1");
+  const [msg, setMsg] = useState("");
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    api("/api/proveedores")
+      .then(setProveedores)
+      .catch((e) => setError(e.message));
+  }, []);
+
+  async function vincular(e) {
+    e.preventDefault();
+    setError("");
+    setMsg("");
+    try {
+      const r = await api("/api/proveedor-producto", {
+        method: "POST",
+        body: JSON.stringify({
+          id_proveedor: Number(idProveedor),
+          id_producto: Number(idProducto),
+        }),
+      });
+      setMsg(r.p_mensaje || "Listo");
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  return (
+    <div className="card">
+      <h2>Proveedores</h2>
+      <Table
+        rows={proveedores}
+        keyField="id_proveedor"
+        columns={[
+          { key: "id_proveedor", label: "ID" },
+          { key: "nombre_proveedor", label: "Nombre" },
+          { key: "direccion", label: "Dirección" },
+        ]}
+      />
+      <h2 style={{ marginTop: 16 }}>Asignar producto a proveedor</h2>
+      <form className="row" onSubmit={vincular}>
+        <input value={idProveedor} onChange={(e) => setIdProveedor(e.target.value)} placeholder="id proveedor" />
+        <input value={idProducto} onChange={(e) => setIdProducto(e.target.value)} placeholder="id producto" />
+        <button className="btn" type="submit">
+          Guardar vínculo
+        </button>
+      </form>
+      {msg && <div className="okBanner">{msg}</div>}
+      {error && <div className="error">{error}</div>}
     </div>
   );
 }
@@ -735,223 +790,50 @@ function Reportes() {
 
   return (
     <div className="card">
-      <h2>Reportes y análisis</h2>
-      <div className="row two" style={{ marginTop: 12 }}>
-        <div>
-          <div className="muted">Filtro HAVING para Top Productos (min total vendido)</div>
-          <input value={min} onChange={(e) => setMin(e.target.value)} />
-        </div>
-        <div style={{ display: "flex", gap: 10, alignItems: "end" }}>
-          <button className="btn" onClick={run}>
-            Ejecutar consultas
-          </button>
-          <button
-            className="btn"
-            onClick={() =>
-              exportCsv(
-                "ventas-por-categoria.csv",
-                porCat,
-                [
-                  { key: "id_categoria", label: "id_categoria" },
-                  { key: "nombre_categoria", label: "nombre_categoria" },
-                  { key: "total_ventas", label: "total_ventas" },
-                ]
-              )
-            }
-          >
-            Exportar CSV
-          </button>
-        </div>
+      <h2>Reportes</h2>
+      <div className="row">
+        <input value={min} onChange={(e) => setMin(e.target.value)} placeholder="Mínimo total" />
+        <button className="btn" onClick={run}>
+          Actualizar
+        </button>
+        <button
+          className="btn"
+          onClick={() =>
+            exportCsv("ventas-por-categoria.csv", porCat, [
+              { key: "id_categoria", label: "id" },
+              { key: "nombre_categoria", label: "categoria" },
+              { key: "total_ventas", label: "total" },
+            ])
+          }
+        >
+          Exportar CSV
+        </button>
       </div>
-
       {error && <div className="error">{error}</div>}
-
       <div className="grid" style={{ marginTop: 16 }}>
         <div className="card">
-          <h2>Top productos</h2>
+          <h3>Top productos</h3>
           <Table
             rows={top}
             keyField="id_producto"
             columns={[
-              { key: "id_producto", label: "ID" },
               { key: "nombre_producto", label: "Producto" },
-              { key: "unidades_vendidas", label: "Unidades" },
               { key: "total_vendido", label: "Total" },
             ]}
           />
         </div>
-
         <div className="card">
-          <h2>Ventas por categoría</h2>
+          <h3>Ventas por categoría</h3>
           <Table
             rows={porCat}
             keyField="id_categoria"
             columns={[
-              { key: "id_categoria", label: "ID" },
               { key: "nombre_categoria", label: "Categoría" },
               { key: "total_ventas", label: "Total" },
             ]}
           />
         </div>
-
-        <div className="card">
-          <h2>Productos con stock bajo</h2>
-          <Table
-            rows={stockBajo}
-            keyField="id_producto"
-            columns={[
-              { key: "id_producto", label: "ID" },
-              { key: "nombre_producto", label: "Producto" },
-              { key: "cantidad", label: "Stock" },
-            ]}
-          />
-        </div>
-
-        <div className="card">
-          <h2>Clientes con compras</h2>
-          <Table
-            rows={clientes}
-            keyField="id_cliente"
-            columns={[
-              { key: "id_cliente", label: "ID" },
-              { key: "nombre", label: "Nombre" },
-              { key: "apellido", label: "Apellido" },
-            ]}
-          />
-        </div>
-
-        <div className="card">
-          <h2>Ventas diarias</h2>
-          <Table
-            rows={ventasDia}
-            keyField="fecha"
-            columns={[
-              { key: "fecha", label: "Fecha" },
-              { key: "total", label: "Total" },
-            ]}
-          />
-        </div>
       </div>
     </div>
   );
 }
-
-function Ventas() {
-  const [idEmpleado, setIdEmpleado] = useState("1");
-  const [idCliente, setIdCliente] = useState("1");
-  const [idProducto, setIdProducto] = useState("1");
-  const [cantidad, setCantidad] = useState("1");
-  const [precio, setPrecio] = useState("10");
-  const [items, setItems] = useState([]);
-  const [error, setError] = useState("");
-  const [ok, setOk] = useState("");
-
-  function addItem() {
-    setOk("");
-    setError("");
-    const it = {
-      id_producto: Number(idProducto),
-      cantidad: Number(cantidad),
-      precio_unitario: Number(precio),
-    };
-    if (!it.id_producto || !it.cantidad || !it.precio_unitario) {
-      setError("Completa id_producto, cantidad y precio_unitario.");
-      return;
-    }
-    setItems((prev) => [...prev, it]);
-  }
-
-  async function crearVenta() {
-    setOk("");
-    setError("");
-    try {
-      const r = await api("/api/ventas", {
-        method: "POST",
-        body: JSON.stringify({
-          id_empleado: Number(idEmpleado),
-          id_cliente: Number(idCliente),
-          items,
-        }),
-      });
-      setItems([]);
-      setOk(`Venta creada. id_factura_m=${r.id_factura_m}`);
-    } catch (e) {
-      setError(e.message);
-    }
-  }
-
-  return (
-    <div className="grid">
-      <div className="card">
-        <h2>Items</h2>
-        <div className="row two">
-          <div>
-            <div className="muted">id_empleado</div>
-            <input value={idEmpleado} onChange={(e) => setIdEmpleado(e.target.value)} />
-          </div>
-          <div>
-            <div className="muted">id_cliente</div>
-            <input value={idCliente} onChange={(e) => setIdCliente(e.target.value)} />
-          </div>
-        </div>
-
-        <div className="row two" style={{ marginTop: 10 }}>
-          <div>
-            <div className="muted">id_producto</div>
-            <input value={idProducto} onChange={(e) => setIdProducto(e.target.value)} />
-          </div>
-          <div>
-            <div className="muted">cantidad</div>
-            <input value={cantidad} onChange={(e) => setCantidad(e.target.value)} />
-          </div>
-        </div>
-        <div className="row two" style={{ marginTop: 10 }}>
-          <div>
-            <div className="muted">precio_unitario</div>
-            <input value={precio} onChange={(e) => setPrecio(e.target.value)} />
-          </div>
-          <div style={{ display: "flex", alignItems: "end" }}>
-            <button className="btn" onClick={addItem}>
-              Agregar item
-            </button>
-          </div>
-        </div>
-
-        <div style={{ marginTop: 12 }}>
-          <Table
-            rows={items.map((x, idx) => ({ ...x, idx }))}
-            keyField="idx"
-            columns={[
-              { key: "id_producto", label: "id_producto" },
-              { key: "cantidad", label: "cantidad" },
-              { key: "precio_unitario", label: "precio_unitario" },
-            ]}
-          />
-        </div>
-
-        <div style={{ marginTop: 12, display: "flex", gap: 10 }}>
-          <button className="btn" onClick={crearVenta} disabled={items.length === 0}>
-            Crear venta
-          </button>
-          <button className="btn danger" onClick={() => setItems([])}>
-            Limpiar
-          </button>
-        </div>
-
-        {ok && <div className="card" style={{ marginTop: 12 }}>{ok}</div>}
-        {error && <div className="error">{error}</div>}
-        <div className="muted" style={{ marginTop: 10 }}>
-          Si la cantidad supera el stock disponible, se mostrará un mensaje de error.
-        </div>
-      </div>
-
-      <div className="card">
-        <h2>Ayuda</h2>
-        <div className="muted">
-          Usa esta pantalla para registrar ventas directamente y validar existencias antes de confirmar.
-        </div>
-      </div>
-    </div>
-  );
-}
-

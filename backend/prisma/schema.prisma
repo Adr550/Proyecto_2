@@ -1,0 +1,22 @@
+generator client {
+  provider = "prisma-client-js"
+  binaryTargets = ["native", "linux-arm64-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model categorias {
+  id_categoria     Int        @id @default(autoincrement())
+  nombre_categoria String
+  productos        productos[]
+}
+
+model productos {
+  id_producto     Int        @id @default(autoincrement())
+  nombre_producto String
+  id_categoria    Int
+  categorias      categorias @relation(fields: [id_categoria], references: [id_categoria], onUpdate: Cascade, onDelete: Restrict)
+}
